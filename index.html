@@ -1,0 +1,138 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>camera-check</title>
+<style>
+  body { background: #111; color: #eee; font: 14px/1.5 monospace; margin: 16px; }
+  #status { white-space: pre-wrap; }
+  video { margin-top: 12px; max-width: 640px; border: 1px solid #444; }
+</style>
+
+<h2>camera-check</h2>
+<p id="status">starting...</p>
+<video id="v" autoplay playsinline muted></video>
+
+<script>
+// Opens the requested camera (and optionally a mic), counts the frames
+// that actually arrive, and reports them to camera-check. The drop count
+// comes from the journal, not from here: the browser keeps a near-steady
+// frame count even while the driver is throwing frames away.
+const q = new URLSearchParams(location.search);
+const want = {
+  width: Number(q.get("width") || 1280),
+  height: Number(q.get("height") || 720),
+  frameRate: 30,
+};
+const wantAudio = q.get("audio") === "1";
+const wantCamera = q.get("camera") || "";
+const wantMic = q.get("mic") || "";
+const session = q.get("session") || "";
+
+const statusEl = document.getElementById("status");
+const v = document.getElementById("v");
+let frames = 0;
+let failures = 0;
+
+function say(msg) {
+  statusEl.textContent = msg;
+  console.log(msg);
+}
+
+function report(payload) {
+  payload.session = session;
+  fetch("/stats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+    .then((res) => {
+      if (res.ok) {
+        failures = 0;
+        return;
+      }
+      throw new Error("stale session");
+    })
+    .catch(() => {
+      failures += 1;
+      if (failures < 3) return;
+      // The tool that opened this page is gone; let go of the camera
+      // instead of leaving it on with nobody reading.
+      const stream = v.srcObject;
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      say("camera-check is not running; capture stopped");
+    });
+}
+
+function match(devices, kind, want) {
+  if (!want) return undefined;
+  const re = new RegExp(want, "i");
+  return devices.find((d) => d.kind === kind && re.test(d.label));
+}
+
+async function probe(constraints) {
+  const stream = await navigator.mediaDevices.getUserMedia(constraints);
+  stream.getTracks().forEach((t) => t.stop());
+}
+
+async function start() {
+  const video = { ...want };
+
+  // Labels are only exposed after a grant, so open the defaults once.
+  try {
+    await probe({ video: true });
+    if (wantAudio) await probe({ audio: true });
+  } catch (err) {
+    report({ error: err.name + ": " + err.message });
+    say("permission failed: " + err.name);
+    return;
+  }
+
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const cameras = devices.filter((d) => d.kind === "videoinput").map((d) => d.label);
+  report({ cameras });
+
+  const camera = match(devices, "videoinput", wantCamera);
+  if (camera) video.deviceId = camera.deviceId;
+  const mic = wantAudio ? match(devices, "audioinput", wantMic) : undefined;
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video,
+      audio: wantAudio ? (mic ? { deviceId: mic.deviceId } : true) : false,
+    });
+  } catch (err) {
+    report({ error: err.name + ": " + err.message });
+    say("getUserMedia failed: " + err.name + " " + err.message);
+    return;
+  }
+
+  const track = stream.getVideoTracks()[0];
+  const settings = track.getSettings();
+  const audioTrack = stream.getAudioTracks()[0];
+  v.srcObject = stream;
+  await v.play().catch(() => {});
+  say("camera: " + track.label + "\nsize: " +
+      settings.width + "x" + settings.height + "\nmic: " +
+      (audioTrack ? audioTrack.label : "none"));
+
+  const tick = () => { frames += 1; v.requestVideoFrameCallback(tick); };
+  v.requestVideoFrameCallback(tick);
+
+  // Measured from the moment the stream is live, not page load.
+  const startedAt = performance.now();
+  setInterval(() => {
+    const elapsed = (performance.now() - startedAt) / 1000;
+    report({
+      camera: track.label,
+      mic: audioTrack ? audioTrack.label : "",
+      cameras,
+      width: settings.width,
+      height: settings.height,
+      frames,
+      fps: elapsed > 0 ? frames / elapsed : 0,
+    });
+  }, 1000);
+}
+
+start();
+</script>

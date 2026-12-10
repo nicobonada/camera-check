@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Measure webcam frame drops while a browser captures it.
+
+Serves a small test page, optionally opens a browser on it, and reports
+the frame rate the page receives next to the capture errors Chromium
+logs to the journal. A healthy camera holds ~30 fps with zero drops.
+
+    ./camera-check                     # serve, print the URL
+    ./camera-check --open helium-work  # also launch a browser
+    ./camera-check --audio --seconds 60
+
+Ctrl-C, or --seconds, prints a summary. Exits non-zero if frames were
+dropped, so it can gate a script.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+# Chromium's v4l2 capture delegate logs this whenever it throws a frame
+# away, which is what shows up as stutter in a call. Keep the match loose:
+# the message text carries "v4l2 buffer contains corrupted data", and the
+# source prefix (v4l2_capture_delegate.cc) should not be required.
+DROP_RE = re.compile(r"v4l2.*corrupted data", re.IGNORECASE)
+
+
+class State:
+    def __init__(self, since: str, session: str) -> None:
+        self.session = session
+        self.since = since
+        self.lock = threading.Lock()
+        self.stats: dict = {}
+        self.drops = 0
+        self.journal_note = ""
+        self.started = time.monotonic()
+        # Capture begins once the page reports frames, not when the tool
+        # starts, so the permission prompt does not dilute the average.
+        self.capture_started: float | None = None
+
+    def snapshot(self) -> tuple[dict, int, float]:
+        with self.lock:
+            began = self.capture_started or self.started
+            return dict(self.stats), self.drops, time.monotonic() - began
+
+
+def count_drops(state: State) -> None:
+    """Recount dropped-frame lines since start.
+
+    Recounting instead of following the journal avoids pipe buffering:
+    journalctl block-buffers when stdout is not a terminal, which hides
+    lines for minutes.
+    """
+    cmd = [
+        "journalctl",
+        "--since",
+        state.since,
+        "-o",
+        "cat",
+        "--no-pager",
+    ]
+    try:
+        out = subprocess.run(
+            cmd, capture_output=True, text=True, check=False
+        ).stdout
+    except FileNotFoundError:
+        state.journal_note = "journalctl not found; drop count unavailable"
+        return
+    count = sum(1 for line in out.splitlines() if DROP_RE.search(line))
+    with state.lock:
+        state.drops = count
+
+
+class Handler(BaseHTTPRequestHandler):
+    state: State
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        if self.path.split("?")[0] not in ("/", "/index.html"):
+            self.send_error(404)
+            return
+        body = (ROOT / "index.html").read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802 - http.server API
+        if self.path.split("?")[0] != "/stats":
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            self.send_error(400)
+            return
+        with self.state.lock:
+            if payload.get("session") != self.state.session:
+                # A tab left over from an earlier run keeps posting; ignore
+                # it so its frame count cannot mix with this one.
+                stale = True
+            else:
+                stale = False
+                self.state.stats = payload
+                if (
+                    payload.get("frames") is not None
+                    and self.state.capture_started is None
+                ):
+                    self.state.capture_started = time.monotonic()
+        if stale:
+            self.send_error(410)
+            return
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *args) -> None:
+        pass  # the summary is the output, not every request
+
+
+def build_url(port: int, args: argparse.Namespace, session: str) -> str:
+    params = [
+        f"width={args.width}",
+        f"height={args.height}",
+        f"audio={1 if args.audio else 0}",
+        f"camera={args.camera}",
+        f"mic={args.mic}",
+        f"session={session}",
+    ]
+    return f"http://127.0.0.1:{port}/?{'&'.join(params)}"
+
+
+def line_for(stats: dict, drops: int, elapsed: float) -> str:
+    if stats.get("error"):
+        return f"{elapsed:5.0f}s  error: {stats['error']}"
+    frames = stats.get("frames")
+    fps = stats.get("fps")
+    if frames is None:
+        return f"{elapsed:5.0f}s  waiting for the page to report"
+    cam = stats.get("camera") or "?"
+    size = f"{stats.get('width', '?')}x{stats.get('height', '?')}"
+    return (
+        f"{elapsed:5.0f}s  {cam} {size}  "
+        f"frames={frames}  fps={fps:.1f}  drops={drops}"
+    )
+
+
+def summary(state: State) -> int:
+    stats, drops, elapsed = state.snapshot()
+    print()
+    if stats.get("cameras"):
+        print("cameras: " + " | ".join(stats["cameras"]))
+    print(f"camera:  {stats.get('camera') or 'none'}")
+    print(f"mic:     {stats.get('mic') or 'none'}")
+    frames = stats.get("frames") or 0
+    fps = (frames / elapsed) if elapsed > 0 else 0.0
+    print(f"window:  {elapsed:.0f}s")
+    print(f"frames:  {frames} ({fps:.1f} fps average)")
+    print(f"drops:   {drops}")
+    if state.journal_note:
+        print(f"note:    {state.journal_note}")
+    if drops:
+        print("\nFrames were dropped. Re-run without --audio to see whether")
+        print("the audio stream is what triggers it.")
+        return 1
+    print("\nNo dropped frames.")
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="camera-check",
+        description="Measure webcam frame drops during a browser capture.",
+    )
+    parser.add_argument("--open", metavar="CMD", help="browser command to launch")
+    parser.add_argument("--width", type=int, default=1280)
+    parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--audio", action="store_true", help="add a mic stream")
+    parser.add_argument("--camera", default="", help="camera label substring")
+    parser.add_argument("--mic", default="", help="mic label substring")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument(
+        "--seconds",
+        type=float,
+        default=0,
+        help="stop after N seconds instead of waiting for Ctrl-C",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    tag = time.strftime("%Y-%m-%d %H:%M:%S")
+    # Tabs from earlier runs keep posting; tag this run so they are ignored.
+    session = secrets.token_hex(4)
+    state = State(since=tag, session=session)
+    Handler.state = state
+
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    url = build_url(args.port, args, session)
+    print(f"serving {url}")
+    if args.open:
+        subprocess.Popen([*shlex.split(args.open), url])
+    else:
+        print("open that URL in a browser, then Ctrl-C for the summary")
+
+    try:
+        while True:
+            time.sleep(2)
+            count_drops(state)
+            stats, drops, elapsed = state.snapshot()
+            print(line_for(stats, drops, elapsed), flush=True)
+            if args.seconds and elapsed >= args.seconds:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+
+    return summary(state)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
