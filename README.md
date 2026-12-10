@@ -35,3 +35,7 @@ errors. Without journal access it still reports frames and fps.
 Only the `v4l2` error text is Chromium-specific; the frame counting works
 for any browser. Tested on NixOS with a Logitech C920 that dropped frames
 only while a mic was open, and a laptop camera that never did.
+
+## License
+
+0BSD - do what you want with it.
